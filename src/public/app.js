@@ -94,6 +94,8 @@ class ClaudeCodeWebInterface {
         if (this.isMobile) {
             this.showModeSwitcher();
         }
+        // Always setup input bar (CSS controls visibility on mobile)
+        this.setupMobileInputBar();
         
         // Check if there are existing sessions
         console.log('[Init] Checking sessions, tabs.size:', this.sessionTabManager.tabs.size);
@@ -103,11 +105,7 @@ class ClaudeCodeWebInterface {
             const firstTabId = this.sessionTabManager.tabs.keys().next().value;
             console.log('[Init] Switching to tab:', firstTabId);
             await this.sessionTabManager.switchToTab(firstTabId);
-            
-            // Hide overlay completely since we have sessions
-            console.log('[Init] About to hide overlay');
-            this.hideOverlay();
-            console.log('[Init] Overlay should be hidden now');
+            // Overlay is managed by session_joined handler (hides if active, shows startPrompt if not)
         } else {
             console.log('[Init] No sessions found, showing folder browser');
             // No sessions - hide loading overlay and show folder picker to create first session
@@ -117,6 +115,48 @@ class ClaudeCodeWebInterface {
         
         window.addEventListener('resize', () => {
             this.fitTerminal();
+        });
+
+        // Re-fit on orientation change (portrait ↔ landscape)
+        screen.orientation?.addEventListener('change', () => {
+            setTimeout(() => this.fitTerminal(), 200);
+        });
+        window.addEventListener('orientationchange', () => {
+            setTimeout(() => this.fitTerminal(), 200);
+        });
+
+        // Keyboard show/hide: use visualViewport to shrink app height so content rises.
+        // Also pin window.scrollY=0 to stop iOS from jumping to top when keyboard hides.
+        if (window.visualViewport) {
+            const onViewportResize = () => {
+                const app = document.getElementById('app');
+                if (app) {
+                    app.style.height = window.visualViewport.height + 'px';
+                }
+                // Prevent iOS from scrolling the page body when keyboard shows/hides
+                window.scrollTo(0, 0);
+                this.fitTerminal();
+                // Keep terminal pinned to bottom after layout changes
+                if (this.terminal) this.terminal.scrollToBottom();
+            };
+            window.visualViewport.addEventListener('resize', onViewportResize);
+            // Intercept visualViewport scroll (iOS pans the viewport when keyboard appears)
+            window.visualViewport.addEventListener('scroll', () => {
+                window.scrollTo(0, 0);
+            });
+        }
+
+        // iOS Safari closes WebSocket when the browser goes to background.
+        // Re-connect silently as soon as the tab becomes visible again.
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible') {
+                const st = this.socket ? this.socket.readyState : WebSocket.CLOSED;
+                if (st === WebSocket.CLOSED || st === WebSocket.CLOSING) {
+                    console.log('[visibilitychange] reconnecting after background');
+                    this.reconnectAttempts = 0;
+                    this._silentReconnect();
+                }
+            }
         });
         
         window.addEventListener('beforeunload', () => {
@@ -188,29 +228,14 @@ class ClaudeCodeWebInterface {
         // Prevent pull-to-refresh on touchmove
         let lastY = 0;
         
+        // Use passive listeners — overscroll-behavior:none on body already prevents pull-to-refresh
         document.addEventListener('touchstart', (e) => {
             lastY = e.touches[0].clientY;
-        }, { passive: false });
-        
+        }, { passive: true });
+
         document.addEventListener('touchmove', (e) => {
-            const y = e.touches[0].clientY;
-            const scrollTop = window.pageYOffset || document.documentElement.scrollTop || document.body.scrollTop || 0;
-            
-            // Prevent pull-to-refresh when at the top and trying to scroll up
-            if (scrollTop === 0 && y > lastY) {
-                e.preventDefault();
-            }
-            
-            lastY = y;
-        }, { passive: false });
-        
-        // Also prevent overscroll on the terminal element
-        const terminal = document.getElementById('terminal');
-        if (terminal) {
-            terminal.addEventListener('touchmove', (e) => {
-                e.stopPropagation();
-            }, { passive: false });
-        }
+            lastY = e.touches[0].clientY;
+        }, { passive: true });
     }
     
     showModeSwitcher() {
@@ -234,21 +259,172 @@ class ClaudeCodeWebInterface {
                         <line x1="15" y1="9" x2="9" y2="15"/>
                     </svg>
                 </button>
+                <button id="scrollUpBtn" class="mode-switcher-btn" title="向上滚动 (长按加速)">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <polyline points="18 15 12 9 6 15"/>
+                    </svg>
+                </button>
+                <button id="scrollDownBtn" class="mode-switcher-btn" title="向下滚动 (长按加速)">
+                    <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <polyline points="6 9 12 15 18 9"/>
+                    </svg>
+                </button>
             `;
             document.body.appendChild(modeSwitcher);
-            
+
             // Add event listener for mode switcher
             document.getElementById('modeSwitcherBtn').addEventListener('click', () => {
                 this.switchMode();
             });
-            
+
             // Add event listener for escape button
             document.getElementById('escapeBtn').addEventListener('click', () => {
                 this.sendEscape();
             });
+
+            // Scroll buttons: tap = 3 lines, long press = accelerating scroll
+            this.setupScrollButton('scrollUpBtn', -1);
+            this.setupScrollButton('scrollDownBtn', 1);
         }
     }
+
+    setupScrollButton(btnId, direction) {
+        const btn = document.getElementById(btnId);
+        if (!btn) return;
+        let timer = null;
+        let speed = 3;
+
+        const scroll = () => {
+            if (this.terminal) this.terminal.scrollLines(direction * speed);
+        };
+
+        const startScroll = (e) => {
+            e.preventDefault();
+            scroll();
+            speed = 3;
+            let elapsed = 0;
+            timer = setInterval(() => {
+                elapsed += 80;
+                if (elapsed > 600) speed = 15; // fast after 600ms
+                else if (elapsed > 300) speed = 7; // medium after 300ms
+                scroll();
+            }, 80);
+        };
+
+        const stopScroll = () => {
+            if (timer) { clearInterval(timer); timer = null; }
+            speed = 3;
+        };
+
+        btn.addEventListener('touchstart', startScroll, { passive: false });
+        btn.addEventListener('touchend', stopScroll);
+        btn.addEventListener('touchcancel', stopScroll);
+        btn.addEventListener('mousedown', startScroll);
+        btn.addEventListener('mouseup', stopScroll);
+        btn.addEventListener('mouseleave', stopScroll);
+    }
     
+    setupMobileScroll() {
+        // Use xterm's scrollLines() API — direct scrollTop manipulation breaks canvas rendering.
+        // Capture phase + stopPropagation: we own vertical swipes before xterm sees them.
+        // passive:true keeps the browser's touch pipeline fast (no waiting for JS).
+        const termEl = document.getElementById('terminal');
+        if (!termEl) return;
+
+        // Measure line height from xterm options (fontSize * lineHeight, fallback 20px)
+        const getLineHeight = () => {
+            if (!this.terminal) return 20;
+            const opts = this.terminal.options;
+            return (opts.fontSize || 14) * (opts.lineHeight || 1.2);
+        };
+
+        let startX = 0, startY = 0, lastY = 0, lastTime = 0;
+        let velocity = 0; // lines/frame at 60fps
+        let rafId = null;
+        let isScrolling = false;
+        let accumPx = 0; // sub-line pixel accumulator
+
+        termEl.addEventListener('touchstart', (e) => {
+            if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+            startX = e.touches[0].clientX;
+            startY = lastY = e.touches[0].clientY;
+            lastTime = Date.now();
+            velocity = 0;
+            accumPx = 0;
+            isScrolling = false;
+        }, { passive: true, capture: true });
+
+        termEl.addEventListener('touchmove', (e) => {
+            if (!this.terminal) return;
+            const x = e.touches[0].clientX;
+            const y = e.touches[0].clientY;
+            const dx = Math.abs(x - startX);
+            const dy = lastY - y; // positive = finger up = scroll down
+            const totalDY = Math.abs(y - startY);
+
+            if (!isScrolling && (totalDY > 5 || dx > 5)) {
+                isScrolling = totalDY >= dx;
+            }
+            if (!isScrolling) return;
+
+            e.stopPropagation(); // xterm won't call preventDefault()
+
+            const now = Date.now();
+            const dt = Math.max(now - lastTime, 1);
+            const lh = getLineHeight();
+            velocity = (dy / dt) * 16 / lh; // lines/frame
+
+            accumPx += dy;
+            const lines = Math.trunc(accumPx / lh);
+            if (lines !== 0) {
+                this.terminal.scrollLines(lines);
+                accumPx -= lines * lh;
+            }
+            lastY = y;
+            lastTime = now;
+        }, { passive: true, capture: true });
+
+        termEl.addEventListener('touchend', () => {
+            if (!isScrolling || !this.terminal) return;
+            const decelerate = () => {
+                if (!this.terminal || Math.abs(velocity) < 0.1) { rafId = null; return; }
+                this.terminal.scrollLines(velocity > 0 ? Math.ceil(velocity) : Math.floor(velocity));
+                velocity *= 0.85;
+                rafId = requestAnimationFrame(decelerate);
+            };
+            rafId = requestAnimationFrame(decelerate);
+        }, { passive: true, capture: true });
+    }
+
+    setupMobileInputBar() {
+        // Guard: only wire up once
+        if (this._mobileInputBarReady) return;
+        const input = document.getElementById('mobileTextInput');
+        const sendBtn = document.getElementById('mobileSendBtn');
+        if (!input || !sendBtn) return;
+        this._mobileInputBarReady = true;
+
+        const sendInput = () => {
+            const text = input.value.trim();
+            if (!text) return;
+            input.value = '';
+            if (this.socket && this.socket.readyState === WebSocket.OPEN) {
+                this.send({ type: 'input', data: text + '\r' });
+            }
+            // Don't steal focus back to terminal — keep keyboard open for next input
+        };
+
+        sendBtn.addEventListener('click', sendInput);
+
+        // Enter = send (Shift+Enter = newline), guard isComposing for IME/voice
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+                e.preventDefault();
+                sendInput();
+            }
+        });
+    }
+
     sendEscape() {
         // Send ESC key to terminal
         if (this.socket && this.socket.readyState === WebSocket.OPEN) {
@@ -328,6 +504,7 @@ class ClaudeCodeWebInterface {
             },
             allowProposedApi: true,
             scrollback: 10000,
+            smoothScrollDuration: 0,
             rightClickSelectsWord: false,
             allowTransparency: true,
             // Disable focus tracking to prevent ^[[I and ^[[O sequences
@@ -341,9 +518,96 @@ class ClaudeCodeWebInterface {
         
         this.terminal.loadAddon(this.fitAddon);
         this.terminal.loadAddon(this.webLinksAddon);
-        
+
         this.terminal.open(document.getElementById('terminal'));
         this.fitTerminal();
+
+        // Fix xterm 5.3.0 iOS voice input double-send bug.
+        //
+        // Root cause: _finalizeComposition (setTimeout A) and _handleAnyTextareaChanges
+        // (setTimeout B) both use setTimeout(0). When A fires before B on iOS,
+        // _dataAlreadySent is still "" so both call triggerDataEvent with the same text.
+        // Path C (_inputEvent) is already blocked by xterm itself when
+        // e.composed=true && _keyDownSeen=true (normal iOS Chinese keyboard case).
+        //
+        // Fix: 150ms dedup window at triggerDataEvent catches all duplicate multi-char
+        // sends (A+B race). Not single-use — blocks every duplicate within the window.
+        const _core = this.terminal._core;
+        try {
+            const _ch = _core && _core._compositionHelper;
+
+            // Patch _inputEvent solely for the iOS Chinese space fix:
+            // xterm blocks space when e.composed=true && _keyDownSeen=true — bypass it.
+            if (_ch && _core._inputEvent) {
+                const _orig = _core._inputEvent.bind(_core);
+                _core._inputEvent = function(ev) {
+                    if (ev.data === ' ' && ev.composed && _core.coreService) {
+                        _core.coreService.triggerDataEvent(' ', true);
+                        if (ev.cancelable) ev.preventDefault();
+                        return true;
+                    }
+                    return _orig(ev);
+                };
+            }
+
+            // Dedup: block duplicate multi-char sends within 150ms.
+            if (_core && _core.coreService) {
+                const _origTDE = _core.coreService.triggerDataEvent.bind(_core.coreService);
+                let _lastText = '', _lastTime = 0;
+                _core.coreService.triggerDataEvent = function(data, wasUserInput) {
+                    if (data && data.length > 1) {
+                        const now = Date.now();
+                        if (data === _lastText && now - _lastTime < 150) return;
+                        _lastText = data;
+                        _lastTime = now;
+                    }
+                    return _origTDE(data, wasUserInput);
+                };
+            }
+        } catch(e) { /* xterm internals unavailable */ }
+
+        // Setup mobile touch-scroll after xterm DOM is ready (always, not just mobile)
+        this.setupMobileScroll();
+
+        // Keyboard Backspace long-press: after 350ms hold, start accelerating delete.
+        // The 350ms threshold avoids double-deletes on normal taps (xterm handles the first).
+        setTimeout(() => {
+            const ta = document.querySelector('.xterm-helper-textarea');
+            if (!ta) return;
+            let _holdTimer = null;   // setTimeout — detects hold
+            let _repeatTimer = null; // setInterval — sends repeating backspaces
+            let _bsElapsed = 0;
+
+            const sendBS = (n) => {
+                if (this.socket && this.socket.readyState === WebSocket.OPEN)
+                    this.send({ type: 'input', data: '\x7f'.repeat(n) });
+            };
+
+            const stopBS = () => {
+                clearTimeout(_holdTimer);  _holdTimer = null;
+                clearInterval(_repeatTimer); _repeatTimer = null;
+                _bsElapsed = 0;
+            };
+
+            ta.addEventListener('keydown', (e) => {
+                if (e.key !== 'Backspace' || e.repeat) return;
+                if (_holdTimer || _repeatTimer) return; // already running
+                // Wait 350ms — if still held, start accelerating delete
+                _holdTimer = setTimeout(() => {
+                    _holdTimer = null;
+                    _bsElapsed = 0;
+                    _repeatTimer = setInterval(() => {
+                        _bsElapsed += 80;
+                        sendBS(_bsElapsed > 600 ? 5 : _bsElapsed > 300 ? 2 : 1);
+                    }, 80);
+                }, 350);
+            });
+
+            ta.addEventListener('keyup', (e) => {
+                if (e.key === 'Backspace') stopBS();
+            });
+            ta.addEventListener('blur', stopBS);
+        }, 500);
 
         this.terminal.onData((data) => {
             if (this.socket && this.socket.readyState === WebSocket.OPEN) {
@@ -360,6 +624,149 @@ class ClaudeCodeWebInterface {
                 this.send({ type: 'resize', cols, rows });
             }
         });
+
+        this.setupSelectionDetector();
+    }
+
+    // ── Interactive selection menu detector ──────────────────────────────────
+    // Reads the visible terminal buffer after each output chunk, detects
+    // inquirer-style menus (❯), numbered lists, and Y/N prompts, then renders
+    // tap-able buttons so mobile users don't need arrow keys.
+
+    setupSelectionDetector() {
+        const panel = document.createElement('div');
+        panel.id = 'selection-panel';
+        document.body.appendChild(panel);
+        this._selectionPanel = panel;
+        this._selectionPanelKey = null;
+        this._outputTextBuf = ''; // rolling plain-text buffer of terminal output
+    }
+
+    // Strip ANSI escape codes and carriage-return rewrites to get plain text
+    _stripAnsi(raw) {
+        return raw
+            .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '') // CSI sequences
+            .replace(/\x1b[()][AB012]/g, '')           // charset
+            .replace(/\x1b[=>]/g, '')                  // other ESC
+            .replace(/\r\n/g, '\n')
+            .replace(/\r/g, '\n');
+    }
+
+    scanTerminalForMenu(rawData) {
+        if (!this._selectionPanel) return;
+
+        // Append stripped output; keep last 3000 chars
+        this._outputTextBuf += this._stripAnsi(rawData);
+        if (this._outputTextBuf.length > 3000)
+            this._outputTextBuf = this._outputTextBuf.slice(-3000);
+
+        // Work with last 30 non-empty lines
+        const lines = this._outputTextBuf.split('\n')
+            .map(l => l.trimEnd())
+            .filter(l => l.length > 0)
+            .slice(-30);
+
+        // ── Detect inquirer.js arrow-key menu (❯ / › marker) ─────────────
+        const arrowItems = [];
+        let curSel = -1;
+        let inArrow = false;
+        for (const line of lines) {
+            const trimmed = line.trim();
+            if (/^[❯›]\s/.test(trimmed)) {
+                curSel = arrowItems.length;
+                inArrow = true;
+                arrowItems.push(trimmed.replace(/^[❯›]\s*/, '').trim());
+            } else if (inArrow && /^\s{2}\S/.test(line)) {
+                arrowItems.push(trimmed);
+            } else if (inArrow && trimmed !== '') {
+                inArrow = false;
+            }
+        }
+
+        // ── Detect numbered menu (1. / 1) style) ─────────────────────────
+        const numberedItems = [];
+        for (const line of lines) {
+            const m = line.match(/^\s*(\d+)[.)]\s+(.+)/);
+            if (m) numberedItems.push({ num: m[1], label: m[2].trim() });
+        }
+
+        // ── Detect Y/N prompt ─────────────────────────────────────────────
+        const hasYN = lines.some(l => /\(Y\/n\)|\(y\/N\)|\(yes\/no\)/i.test(l));
+
+        if (arrowItems.length >= 2 && curSel >= 0) {
+            const key = 'arrow:' + arrowItems.join('|') + ':' + curSel;
+            if (key !== this._selectionPanelKey) {
+                this._selectionPanelKey = key;
+                this._renderArrowMenu(arrowItems, curSel);
+            }
+        } else if (numberedItems.length >= 2 && numberedItems[0].num === '1') {
+            const key = 'num:' + numberedItems.map(i => i.num + i.label).join('|');
+            if (key !== this._selectionPanelKey) {
+                this._selectionPanelKey = key;
+                this._renderNumberedMenu(numberedItems);
+            }
+        } else if (hasYN) {
+            if (this._selectionPanelKey !== 'yn') {
+                this._selectionPanelKey = 'yn';
+                this._renderYNMenu();
+            }
+        } else {
+            if (this._selectionPanelKey !== null) {
+                this._selectionPanelKey = null;
+                this._hideSelectionPanel();
+            }
+        }
+    }
+
+    _renderArrowMenu(items, curSel) {
+        const panel = this._selectionPanel;
+        panel.innerHTML = '<div class="sp-label">选择选项</div>';
+        items.forEach((item, idx) => {
+            const btn = document.createElement('button');
+            btn.className = 'sp-btn' + (idx === curSel ? ' sp-btn-active' : '');
+            btn.textContent = item;
+            btn.addEventListener('click', () => {
+                const diff = idx - curSel;
+                const arrow = diff > 0 ? '\x1b[B' : '\x1b[A';
+                this.send({ type: 'input', data: arrow.repeat(Math.abs(diff)) + '\r' });
+            });
+            panel.appendChild(btn);
+        });
+        panel.style.display = 'block';
+    }
+
+    _renderNumberedMenu(items) {
+        const panel = this._selectionPanel;
+        panel.innerHTML = '<div class="sp-label">选择选项</div>';
+        items.forEach(({ num, label }) => {
+            const btn = document.createElement('button');
+            btn.className = 'sp-btn';
+            btn.textContent = `${num}. ${label}`;
+            btn.addEventListener('click', () => {
+                this.send({ type: 'input', data: num + '\r' });
+            });
+            panel.appendChild(btn);
+        });
+        panel.style.display = 'block';
+    }
+
+    _renderYNMenu() {
+        const panel = this._selectionPanel;
+        panel.innerHTML = '<div class="sp-label">请选择</div>';
+        [['Yes', 'y\r'], ['No', 'n\r']].forEach(([label, data]) => {
+            const btn = document.createElement('button');
+            btn.className = 'sp-btn';
+            btn.textContent = label;
+            btn.addEventListener('click', () => {
+                this.send({ type: 'input', data });
+            });
+            panel.appendChild(btn);
+        });
+        panel.style.display = 'block';
+    }
+
+    _hideSelectionPanel() {
+        if (this._selectionPanel) this._selectionPanel.style.display = 'none';
     }
 
     showSessionSelectionModal() {
@@ -565,9 +972,12 @@ class ClaudeCodeWebInterface {
             
             this.socket.onclose = (event) => {
                 this.updateStatus('Disconnected');
-                // Reconnect button removed with header
-                
-                if (!event.wasClean && this.reconnectAttempts < this.maxReconnectAttempts) {
+
+                // If the page is hidden (user switched apps), don't show error — the
+                // visibilitychange handler will reconnect when they come back.
+                if (document.visibilityState === 'hidden') return;
+
+                if (this.reconnectAttempts < this.maxReconnectAttempts) {
                     setTimeout(() => this.reconnect(), this.reconnectDelay * Math.pow(2, this.reconnectAttempts));
                     this.reconnectAttempts++;
                 } else {
@@ -601,7 +1011,29 @@ class ClaudeCodeWebInterface {
         setTimeout(() => {
             this.connect().catch(err => console.error('Reconnection failed:', err));
         }, 1000);
-        // Reconnect button removed with header
+    }
+
+    // Reconnect without showing any error overlay — used after returning from background.
+    _silentReconnect() {
+        if (this._silentReconnecting) return;
+        this._silentReconnecting = true;
+        this.disconnect();
+        const attempt = (delay) => {
+            setTimeout(() => {
+                this.connect()
+                    .then(() => { this._silentReconnecting = false; })
+                    .catch(() => {
+                        if (this.reconnectAttempts < this.maxReconnectAttempts) {
+                            this.reconnectAttempts++;
+                            attempt(Math.min(delay * 2, 8000));
+                        } else {
+                            this._silentReconnecting = false;
+                            this.showError('Connection lost. Please check your network and try again.');
+                        }
+                    });
+            }, delay);
+        };
+        attempt(500);
     }
 
     send(data) {
@@ -760,16 +1192,19 @@ class ClaudeCodeWebInterface {
                 // Filter out focus tracking sequences (^[[I and ^[[O)
                 const filteredData = message.data.replace(/\x1b\[\[?[IO]/g, '');
                 this.terminal.write(filteredData);
-                
+
                 // Update session activity indicator with output data
                 if (this.sessionTabManager && this.currentClaudeSessionId) {
                     this.sessionTabManager.markSessionActivity(this.currentClaudeSessionId, true, message.data);
                 }
-                
+
                 // Pass output to plan detector
                 if (this.planDetector) {
                     this.planDetector.processOutput(message.data);
                 }
+
+                // Scan for interactive selection menus and show tap buttons
+                this.scanTerminalForMenu(message.data);
                 break;
                 
             case 'exit':
@@ -924,19 +1359,15 @@ class ClaudeCodeWebInterface {
             try {
                 this.fitAddon.fit();
                 
-                // On mobile, ensure terminal doesn't exceed viewport width
-                if (this.isMobile) {
-                    const terminalElement = document.querySelector('.xterm');
-                    if (terminalElement) {
-                        const viewportWidth = window.innerWidth;
-                        const currentWidth = terminalElement.offsetWidth;
-                        
-                        if (currentWidth > viewportWidth) {
-                            // Reduce columns to fit viewport
-                            const charWidth = currentWidth / this.terminal.cols;
-                            const maxCols = Math.floor((viewportWidth - 20) / charWidth);
-                            this.terminal.resize(maxCols, this.terminal.rows);
-                        }
+                // Always ensure terminal doesn't exceed viewport width (critical on mobile portrait)
+                const terminalElement = document.querySelector('.xterm');
+                if (terminalElement && this.terminal) {
+                    const viewportWidth = window.visualViewport ? window.visualViewport.width : window.innerWidth;
+                    const currentWidth = terminalElement.offsetWidth;
+                    if (currentWidth > viewportWidth) {
+                        const charWidth = currentWidth / this.terminal.cols;
+                        const maxCols = Math.floor((viewportWidth - 8) / charWidth);
+                        if (maxCols > 10) this.terminal.resize(maxCols, this.terminal.rows);
                     }
                 }
             } catch (error) {

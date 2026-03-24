@@ -59,8 +59,7 @@ body {
     flex-direction: column;
     height: 100vh;
     height: 100dvh; /* Dynamic viewport height for mobile */
-    max-height: 100vh;
-    max-height: 100dvh;
+    /* max-height removed: visualViewport JS sets height dynamically on keyboard show/hide */
 }
 
 # Icon helpers
@@ -1790,7 +1789,11 @@ pre, code {
         width: 100% !important;
         overflow-x: hidden !important;
         overflow-y: auto !important;
+        -webkit-overflow-scrolling: touch !important;
+        overscroll-behavior: contain !important;
+        will-change: scroll-position;
     }
+
     
     .xterm-screen {
         width: 100% !important;
@@ -1810,6 +1813,26 @@ pre, code {
     }
     
     /* Modal styles are handled in the Mobile Modal Fixes section above */
+}
+
+/* Portrait phone — tight layout */
+@media (max-width: 768px) and (orientation: portrait) {
+    #terminal {
+        padding: 4px; /* minimal padding; buttons are position:fixed so don't need room */
+    }
+
+    .mode-switcher {
+        bottom: 64px;
+        right: 8px;
+        gap: 6px;
+    }
+
+    .mode-switcher-btn,
+    .escape-btn {
+        width: 44px !important;
+        height: 44px !important;
+        padding: 8px !important;
+    }
 }
 
 /* Extra small devices (phones in portrait) */
@@ -1874,11 +1897,12 @@ pre, code {
     }
 }
 
+
 /* Mode Switcher Styles */
 .mode-switcher {
     position: fixed;
-    bottom: 80px; /* Increased from 20px to avoid covering text input */
-    right: 20px;
+    bottom: 20px;
+    right: 16px;
     z-index: 1000;
     display: none;
     flex-direction: column;
@@ -2010,3 +2034,58 @@ pre, code {
 }
 
 /* Commands UI removed */
+
+/* ── Interactive selection panel ─────────────────────────────────────────── */
+#selection-panel {
+    display: none;
+    position: fixed;
+    bottom: 0;
+    left: 0;
+    right: 0;
+    z-index: 2000;
+    background: var(--bg-secondary);
+    border-top: 1px solid var(--border);
+    padding: 8px 10px 10px;
+    max-height: 50vh;
+    overflow-y: auto;
+    box-shadow: 0 -4px 16px rgba(0,0,0,0.4);
+}
+
+.sp-label {
+    font-size: 11px;
+    color: var(--text-secondary);
+    margin-bottom: 6px;
+    font-family: var(--font-mono);
+    letter-spacing: 0.03em;
+}
+
+.sp-btn {
+    display: block;
+    width: 100%;
+    text-align: left;
+    padding: 10px 14px;
+    margin-bottom: 4px;
+    background: var(--bg-tertiary);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    cursor: pointer;
+    font-family: var(--font-mono);
+    font-size: 13px;
+    line-height: 1.4;
+    transition: background 0.15s, border-color 0.15s;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.sp-btn:active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+}
+
+.sp-btn-active {
+    border-color: var(--accent);
+    color: var(--accent);
+}

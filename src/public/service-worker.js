@@ -1,11 +1,15 @@
-const CACHE_NAME = 'claude-code-web-v1';
+const CACHE_NAME = 'claude-code-web-v13';
 const urlsToCache = [
   '/',
   '/index.html',
   '/style.css',
   '/app.js',
   '/session-manager.js',
-  '/plan-detector.js'
+  '/plan-detector.js',
+  '/vendor/xterm.js',
+  '/vendor/xterm.css',
+  '/vendor/addon-fit.js',
+  '/vendor/addon-web-links.js'
 ];
 
 // Install event - cache resources
